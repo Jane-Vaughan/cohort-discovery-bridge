@@ -2,6 +2,8 @@ using CofindBridge.Configuration;
 using CofindBridge.Repositories.DbContexts;
 using CofindBridge.Services;
 using Hangfire;
+using Hangfire.Dashboard;
+using Hangfire.Dashboard.BasicAuthorization;
 using Hangfire.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 
@@ -60,6 +62,27 @@ using (var scope = app.Services.CreateScope())
 {
     scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.Migrate();
 }
+
+app.UseHangfireDashboard("/hangfire", new DashboardOptions
+{
+    Authorization = new[]
+    {
+        new BasicAuthAuthorizationFilter(new BasicAuthAuthorizationFilterOptions
+        {
+            RequireSsl = false,
+            SslRedirect = false,
+            LoginCaseSensitive = true,
+            Users = new[]
+            {
+                new BasicAuthAuthorizationUser
+                {
+                    Login = builder.Configuration["Hangfire:Username"],
+                    PasswordClear = builder.Configuration["Hangfire:Password"]
+                }
+            }
+        })
+    }
+});
 
 app.MapGet("/", () => Results.Ok(new
 {
