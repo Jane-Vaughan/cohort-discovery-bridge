@@ -5,6 +5,18 @@
 name: relay-demo
 
 services:
+  
+  bridge_db:
+    image: postgres:16
+    restart: always
+    ports:
+      - 5433:5432
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: cofind_bridge
+    volumes:
+      - bridge_db_data:/var/lib/postgresql/data
+
   # Relay
   relay_db:
     image: postgres:16
@@ -74,3 +86,6 @@ networks:
   subnode1:
   subnode2:
   parent:
+
+volumes:
+  bridge_db_data:
