@@ -7,51 +7,97 @@ namespace CofindBridge.Services;
 
 public sealed class CohortDiscoveryPollingWorker : BackgroundService
 {
+    private static readonly TimeSpan SupervisorInterval = TimeSpan.FromSeconds(15);
+
     private readonly ICohortDiscoveryClient _client;
     private readonly BridgeOptions _options;
     private readonly ILogger<CohortDiscoveryPollingWorker> _logger;
     private readonly ITesSubmissionService _tesSubmissionService;
+    private readonly IServiceScopeFactory _serviceScopeFactory;
+
+    private readonly Dictionary<string, (CancellationTokenSource Cts, Task Task)> _runningLoops = new();
 
     public CohortDiscoveryPollingWorker(
         ICohortDiscoveryClient client,
         IOptions<BridgeOptions> options,
         ILogger<CohortDiscoveryPollingWorker> logger,
-        ITesSubmissionService tesSubmissionService)
+        ITesSubmissionService tesSubmissionService,
+        IServiceScopeFactory serviceScopeFactory)
     {
         _client = client;
         _options = options.Value;
         _logger = logger;
         _tesSubmissionService = tesSubmissionService;
+        _serviceScopeFactory = serviceScopeFactory;
     }
 
-    protected override async Task ExecuteAsync(
-        CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (_options.Collections.Count == 0)
+        while (!stoppingToken.IsCancellationRequested)
         {
-            throw new InvalidOperationException(
-                "At least one collection must be configured.");
+            try
+            {
+                await ReconcileAsync(stoppingToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed reconciling active collection polling loops");
+            }
+
+            try
+            {
+                await Task.Delay(SupervisorInterval, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
         }
 
-        _logger.LogInformation(
-            "Cohort Discovery Bridge started with {CollectionCount} collections",
-            _options.Collections.Count);
+        foreach ((CancellationTokenSource cts, _) in _runningLoops.Values)
+        {
+            cts.Cancel();
+        }
 
-        var pollingTasks = _options.Collections.Select(
-            collection => PollCollectionAsync(
-                collection.CollectionId,
-                stoppingToken));
-
-        await Task.WhenAll(pollingTasks);
+        await Task.WhenAll(_runningLoops.Values.Select(x => x.Task));
     }
 
-    private async Task PollCollectionAsync(
-        string collectionId,
-        CancellationToken stoppingToken)
+    private async Task ReconcileAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation(
-            "Polling for Collection: {CollectionId}",
-            collectionId);
+        using IServiceScope scope = _serviceScopeFactory.CreateScope();
+        ICollectionStore store = scope.ServiceProvider.GetRequiredService<ICollectionStore>();
+
+        IReadOnlyList<PollingTarget> enabled = await store.GetEnabledCollectionsAsync(stoppingToken);
+        HashSet<string> enabledIds = enabled.Select(c => c.CollectionId).ToHashSet();
+
+        // Stop loops for collections that are no longer enabled (disabled or removed)
+        foreach (string collectionId in _runningLoops.Keys.Where(id => !enabledIds.Contains(id)).ToList())
+        {
+            (CancellationTokenSource cts, Task task) = _runningLoops[collectionId];
+            cts.Cancel();
+            await task;
+            cts.Dispose();
+            _runningLoops.Remove(collectionId);
+
+            _logger.LogInformation("Stopped polling loop for collection {CollectionId}", collectionId);
+        }
+
+        // Start loops for newly-enabled collections
+        foreach (PollingTarget collection in enabled)
+        {
+            if (_runningLoops.ContainsKey(collection.CollectionId)) continue;
+
+            CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            Task task = PollCollectionAsync(collection.CollectionId, collection.TreName, collection.TaskApiClientId, collection.TaskApiClientSecret, cts.Token);
+            _runningLoops[collection.CollectionId] = (cts, task);
+
+            _logger.LogInformation("Started polling loop for collection {CollectionId} (TRE {TreName})", collection.CollectionId, collection.TreName);
+        }
+    }
+
+    private async Task PollCollectionAsync(string collectionId, string treName, string taskApiClientId, string taskApiClientSecret, CancellationToken stoppingToken)
+    {
+        _logger.LogInformation("Polling for Collection: {CollectionId}", collectionId);
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -59,12 +105,17 @@ public sealed class CohortDiscoveryPollingWorker : BackgroundService
             {
                 var job = await _client.FetchPendingTaskAsync(
                     collectionId,
+                    taskApiClientId,
+                    taskApiClientSecret,
                     stoppingToken);
 
                 if (job is not null)
                 {
                     await ProcessJobAsync(
                         collectionId,
+                        treName,
+                        taskApiClientId,
+                        taskApiClientSecret,
                         job,
                         stoppingToken);
                 }
@@ -103,6 +154,9 @@ public sealed class CohortDiscoveryPollingWorker : BackgroundService
 
     private async Task ProcessJobAsync(
         string collectionId,
+        string treName,
+        string taskApiClientId,
+        string taskApiClientSecret,
         AvailabilityJob job,
         CancellationToken cancellationToken)
     {
@@ -110,8 +164,6 @@ public sealed class CohortDiscoveryPollingWorker : BackgroundService
             "Processing availability job {Uuid} for collection {CollectionId}",
             job.Uuid,
             collectionId);
-
-        var treName = GetCollection(collectionId).TreName;
 
         // Submit the availability task to TES API.
         var tesTaskId = await _tesSubmissionService.SubmitAvailabilityTaskAsync(job, _options.Project,
@@ -182,6 +234,8 @@ public sealed class CohortDiscoveryPollingWorker : BackgroundService
         await _client.SubmitResultAsync(
             job.Uuid,
             collectionId,
+            taskApiClientId,
+            taskApiClientSecret,
             jobResult,
             cancellationToken);
 
@@ -189,11 +243,5 @@ public sealed class CohortDiscoveryPollingWorker : BackgroundService
             "Successfully submitted result for availability job {Uuid} to collection {CollectionId}",
             job.Uuid,
             collectionId);
-    }
-
-    private BridgeCollectionOptions GetCollection(string collectionId)
-    {
-        return _options.Collections.FirstOrDefault(c => string.Equals(c.CollectionId,collectionId,StringComparison.OrdinalIgnoreCase))
-               ?? throw new InvalidOperationException($"No configuration found for collection {collectionId}.");
     }
 }
