@@ -6,6 +6,7 @@ using Hangfire.Dashboard;
 using Hangfire.Dashboard.BasicAuthorization;
 using Hangfire.PostgreSql;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -55,6 +56,7 @@ builder.Services.AddHangfire(config => config
     .UseRecommendedSerializerSettings()
     .UsePostgreSqlStorage(options => options.UseNpgsqlConnection(connectionString)));
 builder.Services.AddHangfireServer();
+builder.Services.AddScoped<ITesSubmissionPollingJob, TesSubmissionPollingJob>();
 
 var app = builder.Build();
 
@@ -62,6 +64,11 @@ using (var scope = app.Services.CreateScope())
 {
     scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.Migrate();
 }
+
+var tesPollIntervalSeconds = Math.Max(1,app.Services.GetRequiredService<IOptions<TesOptions>>().Value.PollIntervalSeconds);
+
+app.Services.GetRequiredService<IRecurringJobManager>().AddOrUpdate<ITesSubmissionPollingJob>("poll-tes-submissions",
+    job => job.PollInFlightSubmissionsAsync(CancellationToken.None),$"*/{tesPollIntervalSeconds} * * * * *");
 
 app.UseHangfireDashboard("/hangfire", new DashboardOptions
 {
