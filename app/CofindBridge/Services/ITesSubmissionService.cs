@@ -17,10 +17,6 @@ public interface ITesSubmissionService
         string treName,
         CancellationToken cancellationToken);
 
-    Task<JsonDocument> WaitForCompletionAsync(
-        int childSubmissionId,
-        CancellationToken cancellationToken);
-
     Task<TesSubmissionStatusResult> GetSubmissionStatusAsync(
         int childSubmissionId,
         CancellationToken cancellationToken);

@@ -38,8 +38,8 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
         {
             if (now >= submission.ExpiresAt)
             {
-                _logger.LogWarning("TES submission {TesSubmissionId} for availability job {JobUuid} expired " +
-                    "(submitted {SubmittedAt:O}); no longer polling.",submission.TesSubmissionId, submission.JobUuid, submission.SubmittedAt);
+                _logger.LogWarning("TES submission {TesSubmissionId} for {JobType} job {JobUuid} expired " +
+                    "(submitted {SubmittedAt:O}); no longer polling.",submission.TesSubmissionId, submission.JobType, submission.JobUuid, submission.SubmittedAt);
 
                 submission.Status = JobSubmissionStatus.Expired;
                 await _db.SaveChangesAsync(cancellationToken);
@@ -52,8 +52,8 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex,"Error polling TES submission {TesSubmissionId} for availability job {JobUuid}",
-                    submission.TesSubmissionId,submission.JobUuid);
+                _logger.LogError(ex,"Error polling TES submission {TesSubmissionId} for {JobType} job {JobUuid}",
+                    submission.TesSubmissionId,submission.JobType,submission.JobUuid);
             }
         }
     }
@@ -89,6 +89,23 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
 
         using var output = await _tesSubmissionService.DownloadResultsFromS3Async(submission.TesSubmissionId.ToString(),status.OutputBucket!,cancellationToken);
 
+        var jobResult = submission.JobType switch
+        {
+            JobSubmissionType.Availability => BuildAvailabilityResult(submission, output),
+            JobSubmissionType.Distribution => BuildDistributionResult(submission, output),
+            _ => throw new InvalidOperationException($"Unsupported job type {submission.JobType} for TES submission {submission.TesSubmissionId}.")
+        };
+
+        await _cohortDiscoveryClient.SubmitResultAsync(submission.JobUuid,submission.CollectionId,submission.QueueSuffix,jobResult,cancellationToken);
+
+        submission.Status = JobSubmissionStatus.Completed;
+        submission.CompletedAt = DateTime.UtcNow;
+
+        _logger.LogInformation("Successfully submitted result for {JobType} job {Uuid} to collection {CollectionId}",submission.JobType,submission.JobUuid,submission.CollectionId);
+    }
+
+    private static JobResult BuildAvailabilityResult(JobSubmission submission, JsonDocument output)
+    {
         if (!output.RootElement.TryGetProperty("queryResult", out var queryResultElement))
         {
             throw new InvalidOperationException($"TES output for submission {submission.TesSubmissionId} does not contain queryResult.");
@@ -97,7 +114,7 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
         var queryResult = JsonSerializer.Deserialize<QueryResult>(queryResultElement.GetRawText(),new JsonSerializerOptions(JsonSerializerDefaults.Web))
                            ?? throw new InvalidOperationException($"Could not deserialize queryResult for TES submission {submission.TesSubmissionId}.");
 
-        var jobResult = new JobResult
+        return new JobResult
         {
             Status = "ok",
             ProtocolVersion = submission.ProtocolVersion,
@@ -105,12 +122,34 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
             Uuid = submission.JobUuid,
             Results = queryResult
         };
+    }
 
-        await _cohortDiscoveryClient.SubmitResultAsync(submission.JobUuid,submission.CollectionId,".a",jobResult,cancellationToken);
+    private static JobResult BuildDistributionResult(JobSubmission submission, JsonDocument output)
+    {
+        if (!output.RootElement.TryGetProperty("queryResult", out _))
+        {
+            throw new InvalidOperationException(
+                $"TES output for submission {submission.TesSubmissionId} does not contain queryResult.");
+        }
 
-        submission.Status = JobSubmissionStatus.Completed;
-        submission.CompletedAt = DateTime.UtcNow;
+        var outputResult = JsonSerializer.Deserialize<JobResult>(
+                               output.RootElement.GetRawText(),
+                               new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                           ?? throw new InvalidOperationException(
+                               $"Could not deserialize distribution output for TES submission {submission.TesSubmissionId}.");
 
-        _logger.LogInformation("Successfully submitted result for availability job {Uuid} to collection {CollectionId}",submission.JobUuid,submission.CollectionId);
+        foreach (var file in outputResult.Results.Files)
+        {
+            if (string.IsNullOrWhiteSpace(file.FileData))
+            {
+                throw new InvalidOperationException(
+                    $"Distribution output for TES submission {submission.TesSubmissionId} " +
+                    $"contains an empty file named '{file.FileName}'.");
+            }
+
+            file.WithData(file.FileData);
+        }
+
+        return outputResult;
     }
 }

@@ -13,6 +13,10 @@ public class JobSubmission
 
     public string ProtocolVersion { get; set; } = string.Empty;
 
+    public JobSubmissionType JobType { get; set; }
+
+    public string QueueSuffix { get; set; } = string.Empty;
+
     public string TesTaskId { get; set; } = string.Empty;
 
     public int TesSubmissionId { get; set; }
@@ -37,4 +41,10 @@ public enum JobSubmissionStatus
     Completed = 2,
     Failed = 3,
     Expired = 4
+}
+
+public enum JobSubmissionType
+{
+    Availability = 0,
+    Distribution = 1
 }

@@ -43,6 +43,9 @@ namespace CofindBridge.Migrations
                     b.Property<DateTime>("ExpiresAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int>("JobType")
+                        .HasColumnType("integer");
+
                     b.Property<string>("JobUuid")
                         .IsRequired()
                         .HasColumnType("text");
@@ -51,6 +54,10 @@ namespace CofindBridge.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("ProtocolVersion")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("QueueSuffix")
                         .IsRequired()
                         .HasColumnType("text");
 

@@ -230,68 +230,6 @@ public class TesSubmissionService : ITesSubmissionService
         return taskId;
     }
 
-    public async Task<JsonDocument> WaitForCompletionAsync(
-        int submissionId,
-        CancellationToken cancellationToken)
-    {
-        var startTime = DateTime.UtcNow;
-
-        while (DateTime.UtcNow - startTime <
-               TimeSpan.FromSeconds(_options.TimeoutSeconds))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var response = await _httpClient.GetAsync(
-                $"api/Submission/GetASubmission/{submissionId}?responseType=summary",
-                cancellationToken);
-
-            response.EnsureSuccessStatusCode();
-
-            var json = await response.Content.ReadAsStringAsync(
-                cancellationToken);
-
-            using var document = JsonDocument.Parse(json);
-
-            var status = document.RootElement
-                .GetProperty("status")
-                .GetInt32();
-
-            switch (status)
-            {
-                case 11: // Completed
-                    _logger.LogInformation(
-                        "TES submission {SubmissionId} completed.",
-                        submissionId);
-
-                    return JsonDocument.Parse(json);
-
-                case 27: // Failed
-                case 25: // PodProcessingFailed
-                    throw new InvalidOperationException(
-                        $"TES submission {submissionId} failed with status {status}.");
-
-                case 16: // Cancelled
-                case 6: // DataOutApprovalRejected
-                    throw new InvalidOperationException(
-                        $"TES submission {submissionId} was cancelled or rejected. Status: {status}");
-
-                default:
-                    _logger.LogDebug(
-                        "TES submission {SubmissionId} is still processing. Status: {Status}",
-                        submissionId,
-                        status);
-                    break;
-            }
-
-            await Task.Delay(
-                TimeSpan.FromSeconds(_options.PollIntervalSeconds),
-                cancellationToken);
-        }
-
-        throw new TimeoutException(
-            $"TES submission {submissionId} did not complete within {_options.TimeoutSeconds} seconds.");
-    }
-
     public async Task<TesSubmissionStatusResult> GetSubmissionStatusAsync(
         int submissionId,
         CancellationToken cancellationToken)
