@@ -104,10 +104,89 @@ public class TesSubmissionService : ITesSubmissionService
             creation_time = (string?)null
         };
 
+        return await SubmitTaskAsync(tesTask, "availability", cancellationToken);
+    }
+
+    public async Task<string> SubmitDistributionTaskAsync(
+        CollectionAnalysisJob job,
+        string project,
+        string treName,
+        CancellationToken cancellationToken)
+    {
+        var distributionQuery = new
+        {
+            code = job.Code,
+            analysis = job.Analysis,
+            uuid = job.Uuid,
+            collection = job.Collection,
+            owner = job.Owner
+        };
+
+        var distributionQueryJson = JsonSerializer.Serialize(distributionQuery);
+
+        var tesTask = new
+        {
+            state = 0,
+            name = "Bunny Distribution Query",
+            description = "",
+            inputs = (object?)null,
+            outputs = new[]
+            {
+                new
+                {
+                    name = "Query Results",
+                    description = "Results from the requested query execution",
+                    url = "s3://",
+                    path = "/outputs",
+                    type = "DIRECTORY"
+                }
+            },
+            resources = (object?)null,
+            executors = new[]
+            {
+                new
+                {
+                    image =
+                        "ghcr.io/health-informatics-uon/five-safes-tes-analytics-bunny-cli:1.6.0",
+                    command = new[]
+                    {
+                        "--body-json",
+                        distributionQueryJson,
+                        "--output",
+                        "/outputs/output.json",
+                        "--no-encode"
+                    },
+                    workdir = (string?)null,
+                    stdin = (string?)null,
+                    stdout = (string?)null,
+                    stderr = (string?)null,
+                    env = (object?)null
+                }
+            },
+            volumes = (object?)null,
+            tags = new Dictionary<string, string>
+            {
+                ["project"] = project,
+                ["tres"] = treName
+            },
+            logs = (object?)null,
+            creation_time = DateTimeOffset.UtcNow.ToString("O")
+        };
+
+        return await SubmitTaskAsync(tesTask, "distribution", cancellationToken);
+    }
+
+    private async Task<string> SubmitTaskAsync(
+        object tesTask,
+        string taskType,
+        CancellationToken cancellationToken)
+    {
+
         var path = _options.SubmitPath.TrimStart('/');
 
         _logger.LogInformation(
-            "Submitting TES availability task to {BaseUrl}/{Path}",
+            "Submitting TES {TaskType} task to {BaseUrl}/{Path}",
+            taskType,
             _options.BaseUrl,
             path);
 
@@ -122,7 +201,8 @@ public class TesSubmissionService : ITesSubmissionService
         if (!response.IsSuccessStatusCode)
         {
             _logger.LogError(
-                "TES submission failed with {StatusCode}: {Body}",
+                "TES {TaskType} submission failed with {StatusCode}: {Body}",
+                taskType,
                 (int)response.StatusCode,
                 responseBody);
 
@@ -143,10 +223,73 @@ public class TesSubmissionService : ITesSubmissionService
         var taskId = idElement.GetString()!;
 
         _logger.LogInformation(
-            "TES task submitted successfully. Task ID: {TaskId}",
+            "TES {TaskType} task submitted successfully. Task ID: {TaskId}",
+            taskType,
             taskId);
 
         return taskId;
+    }
+
+    public async Task<JsonDocument> WaitForCompletionAsync(
+        int submissionId,
+        CancellationToken cancellationToken)
+    {
+        var startTime = DateTime.UtcNow;
+
+        while (DateTime.UtcNow - startTime <
+               TimeSpan.FromSeconds(_options.TimeoutSeconds))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var response = await _httpClient.GetAsync(
+                $"api/Submission/GetASubmission/{submissionId}?responseType=summary",
+                cancellationToken);
+
+            response.EnsureSuccessStatusCode();
+
+            var json = await response.Content.ReadAsStringAsync(
+                cancellationToken);
+
+            using var document = JsonDocument.Parse(json);
+
+            var status = document.RootElement
+                .GetProperty("status")
+                .GetInt32();
+
+            switch (status)
+            {
+                case 11: // Completed
+                    _logger.LogInformation(
+                        "TES submission {SubmissionId} completed.",
+                        submissionId);
+
+                    return JsonDocument.Parse(json);
+
+                case 27: // Failed
+                case 25: // PodProcessingFailed
+                    throw new InvalidOperationException(
+                        $"TES submission {submissionId} failed with status {status}.");
+
+                case 16: // Cancelled
+                case 6: // DataOutApprovalRejected
+                    throw new InvalidOperationException(
+                        $"TES submission {submissionId} was cancelled or rejected. Status: {status}");
+
+                default:
+                    _logger.LogDebug(
+                        "TES submission {SubmissionId} is still processing. Status: {Status}",
+                        submissionId,
+                        status);
+                    break;
+            }
+
+            await Task.Delay(
+                TimeSpan.FromSeconds(_options.PollIntervalSeconds),
+                cancellationToken);
+        }
+
+        throw new TimeoutException(
+            $"TES submission {submissionId} did not complete within {_options.TimeoutSeconds} seconds.");
     }
 
     public async Task<TesSubmissionStatusResult> GetSubmissionStatusAsync(
@@ -258,43 +401,37 @@ public class TesSubmissionService : ITesSubmissionService
             $"?parentSubmissionId={parentSubmissionId}" +
             $"&treName={Uri.EscapeDataString(treName)}";
 
-        const int maxAttempts = 10;
-        var delay = TimeSpan.FromSeconds(1);
+        var timeout = TimeSpan.FromSeconds(_options.TimeoutSeconds);
+        var startTime = DateTime.UtcNow;
 
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        while (DateTime.UtcNow - startTime < timeout)
         {
             using var response = await _httpClient.GetAsync(url, cancellationToken);
 
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
-                if (attempt == maxAttempts)
-                {
-                    break;
-                }
-
                 _logger.LogDebug(
-                    "Child submission for parent {ParentSubmissionId}, TRE {TreName} not yet " +
-                    "available (attempt {Attempt}/{MaxAttempts}); retrying in {Delay}.",
+                    "No child submission is available yet for parent {ParentSubmissionId} and TRE {TreName}",
                     parentSubmissionId,
-                    treName,
-                    attempt,
-                    maxAttempts,
-                    delay);
+                    treName);
 
-                await Task.Delay(delay, cancellationToken);
+                await Task.Delay(
+                    TimeSpan.FromSeconds(_options.PollIntervalSeconds),
+                    cancellationToken);
                 continue;
             }
 
             response.EnsureSuccessStatusCode();
 
-            using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var json = await JsonDocument.ParseAsync(content, cancellationToken: cancellationToken);
+            await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var json = await JsonDocument.ParseAsync(
+                content,
+                cancellationToken: cancellationToken);
 
             return json.RootElement.GetProperty("id").GetInt32();
         }
-
-        throw new InvalidOperationException(
-            $"No child submission appeared for parent {parentSubmissionId}, TRE {treName} " +
-            $"after {maxAttempts} attempts.");
+        throw new TimeoutException(
+            $"No child submission was found for parent submission {parentSubmissionId} " +
+            $"and TRE '{treName}' within {_options.TimeoutSeconds} seconds.");
     }
 }

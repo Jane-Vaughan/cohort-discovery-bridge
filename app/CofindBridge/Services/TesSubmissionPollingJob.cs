@@ -106,7 +106,7 @@ public class TesSubmissionPollingJob : ITesSubmissionPollingJob
             Results = queryResult
         };
 
-        await _cohortDiscoveryClient.SubmitResultAsync(submission.JobUuid,submission.CollectionId,jobResult,cancellationToken);
+        await _cohortDiscoveryClient.SubmitResultAsync(submission.JobUuid,submission.CollectionId,".a",jobResult,cancellationToken);
 
         submission.Status = JobSubmissionStatus.Completed;
         submission.CompletedAt = DateTime.UtcNow;
